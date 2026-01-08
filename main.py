@@ -1,71 +1,63 @@
 """
-Telegram License Admin Bot
-Manages license keys for VideoApp via Supabase.
+Telegram Admin Bot for License Management - Replit Version
+Auto-runs with web server for UptimeRobot pinging
 """
 
+import os
+import sys
 import asyncio
 import secrets
 import string
 import hashlib
+import threading
+from pathlib import Path
 from datetime import datetime
+from http.server import HTTPServer, BaseHTTPRequestHandler
+
+# Add parent directory for imports
+sys.path.insert(0, str(Path(__file__).parent))
 
 try:
     from telegram import Update
     from telegram.ext import Application, CommandHandler, ContextTypes
 except ImportError:
-    print("pip install python-telegram-bot")
-    exit(1)
+    print("❌ Need python-telegram-bot")
+    sys.exit(1)
 
-try:
-    import httpx
-except ImportError:
-    print("pip install httpx")
-    exit(1)
+from core.supabase_client import get_client
 
-import os
-
-# ============ CONFIGURATION ============
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "8313129181:AAFaFUQNMG7u2DmZz7CpNtK3uxey8s7XYaM")
+# ============ CONFIGURATION (from Replit Secrets) ============
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 ADMIN_PASS = os.environ.get("ADMIN_PASS", "admin123")
-ADMIN_USER_IDS = [5943564319]
+ADMIN_USER_IDS_STR = os.environ.get("ADMIN_USER_IDS", "")
 
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://wztlqmizkdlxnbxxhuhd.supabase.co")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Ind6dGxxbWl6a2RseG5ieHhodWhkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjcyNzA2MDQsImV4cCI6MjA4Mjg0NjYwNH0.mQ44SP05E7zo0bYuwIjV0YuViAxqln2vTTEAz3ud_yk")
-# =======================================
+# Parse admin IDs
+ADMIN_USER_IDS = []
+if ADMIN_USER_IDS_STR:
+    ADMIN_USER_IDS = [int(x.strip()) for x in ADMIN_USER_IDS_STR.split(",") if x.strip()]
 
-
-class SimpleSupabaseClient:
-    def __init__(self, url: str, key: str):
-        self.url = url.rstrip('/')
-        self.headers = {
-            "apikey": key,
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json"
-        }
+# ============ WEB SERVER (for UptimeRobot) ============
+class KeepAliveHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header('Content-type', 'text/html')
+        self.end_headers()
+        self.wfile.write(b'Bot is running!')
     
-    def rpc(self, function_name: str, params: dict) -> tuple:
-        try:
-            with httpx.Client(timeout=30.0) as client:
-                response = client.post(
-                    f"{self.url}/rest/v1/rpc/{function_name}",
-                    headers=self.headers,
-                    json=params
-                )
-                if response.status_code == 200:
-                    return True, response.json()
-                return False, f"HTTP {response.status_code}: {response.text}"
-        except Exception as e:
-            return False, str(e)
+    def log_message(self, format, *args):
+        pass  # Suppress logs
 
+def run_web_server():
+    port = int(os.environ.get("PORT", 8080))
+    server = HTTPServer(('0.0.0.0', port), KeepAliveHandler)
+    print(f"🌐 Web server running on port {port}")
+    server.serve_forever()
 
-supabase = SimpleSupabaseClient(SUPABASE_URL, SUPABASE_KEY)
-
-
+# ============ BOT FUNCTIONS ============
 def is_admin(user_id: int) -> bool:
     if not ADMIN_USER_IDS:
         return True
     return user_id in ADMIN_USER_IDS
-
 
 def generate_key_string(tier: str, duration_days: int = 30) -> str:
     tier_code = 'ULT' if tier.lower() == 'ultra' else 'PRO'
@@ -75,102 +67,130 @@ def generate_key_string(tier: str, duration_days: int = 30) -> str:
     checksum = hashlib.md5(key.encode()).hexdigest()[:4].upper()
     return f"{key}-{checksum}"
 
-
 def create_key(tier: str, duration_days: int = 30) -> tuple:
+    client = get_client()
     key = generate_key_string(tier, duration_days)
-    success, result = supabase.rpc("rpc_admin_create_key", {
+    
+    success, result = client.rpc("rpc_admin_create_key", {
         "p_admin_pass": ADMIN_PASS,
         "p_key": key,
         "p_plan": tier.lower(),
         "p_duration_days": duration_days
     })
-    if success and isinstance(result, dict) and result.get("success"):
-        return True, key
-    return False, result.get("error", str(result)) if isinstance(result, dict) else str(result)
-
+    
+    if success and isinstance(result, dict):
+        if result.get("success"):
+            return True, key
+        return False, result.get("error", "Unknown error")
+    
+    return False, f"RPC error: {result}"
 
 async def get_my_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    await update.message.reply_text(
-        f"🆔 Your ID: `{user.id}`\nUsername: @{user.username or 'N/A'}",
-        parse_mode='Markdown'
-    )
+    msg = f"""
+🆔 **Thông tin của bạn**
 
+User ID: `{user.id}`
+Username: @{user.username or 'N/A'}
+Tên: {user.first_name} {user.last_name or ''}
+
+👆 Copy số ID ở trên để thêm vào ADMIN_USER_IDS
+"""
+    await update.message.reply_text(msg, parse_mode='Markdown')
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ Access denied")
+        await update.message.reply_text("⛔ Không có quyền truy cập")
         return
     
-    await update.message.reply_text("""
-🔑 *License Admin Bot*
+    help_text = """
+🔑 **License Admin Bot**
 
-• `/pro username [days]` - Create PRO key
-• `/ultra username [days]` - Create ULTRA key  
-• `/check username` - Check user
-• `/users` - List users
-• `/keys` - Unused keys
-• `/myid` - Your Telegram ID
-""", parse_mode='Markdown')
+**Tạo key:**
+• `/pro username` - Tạo PRO key 30 ngày
+• `/pro username 60` - Tạo PRO key 60 ngày
+• `/ultra username` - Tạo ULTRA key 30 ngày
 
+**Kiểm tra:**
+• `/check username` - Kiểm tra user
+• `/users` - Danh sách tất cả users
+• `/keys` - Keys chưa sử dụng
+
+**Ví dụ:**
+`/pro john123`
+→ Tạo key PRO 30 ngày cho john123
+"""
+    await update.message.reply_text(help_text, parse_mode='Markdown')
 
 async def create_pro_key(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ Access denied")
+        await update.message.reply_text("⛔ Không có quyền")
         return
     
     if not context.args:
-        await update.message.reply_text("❌ Usage: /pro <username> [days]")
+        await update.message.reply_text("❌ Dùng: /pro <username> [days]")
         return
     
     username = context.args[0]
     days = int(context.args[1]) if len(context.args) > 1 else 30
+    
+    await update.message.reply_text(f"⏳ Đang tạo PRO key cho {username}...")
     
     success, result = create_key('pro', days)
     
     if success:
-        await update.message.reply_text(
-            f"✅ *PRO Key Created*\n\n👤 User: `{username}`\n🔑 Key: `{result}`\n📅 Days: {days}",
-            parse_mode='Markdown'
-        )
+        msg = f"""
+✅ **PRO Key Created**
+
+👤 User: `{username}`
+🔑 Key: `{result}`
+📅 Days: {days}
+"""
+        await update.message.reply_text(msg, parse_mode='Markdown')
     else:
         await update.message.reply_text(f"❌ Error: {result}")
 
-
 async def create_ultra_key(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ Access denied")
+        await update.message.reply_text("⛔ Không có quyền")
         return
     
     if not context.args:
-        await update.message.reply_text("❌ Usage: /ultra <username> [days]")
+        await update.message.reply_text("❌ Dùng: /ultra <username> [days]")
         return
     
     username = context.args[0]
     days = int(context.args[1]) if len(context.args) > 1 else 30
     
+    await update.message.reply_text(f"⏳ Đang tạo ULTRA key cho {username}...")
+    
     success, result = create_key('ultra', days)
     
     if success:
-        await update.message.reply_text(
-            f"✅ *ULTRA Key Created*\n\n👤 User: `{username}`\n🔑 Key: `{result}`\n📅 Days: {days}",
-            parse_mode='Markdown'
-        )
+        msg = f"""
+✅ **ULTRA Key Created**
+
+👤 User: `{username}`
+🔑 Key: `{result}`
+📅 Days: {days}
+"""
+        await update.message.reply_text(msg, parse_mode='Markdown')
     else:
         await update.message.reply_text(f"❌ Error: {result}")
 
-
 async def check_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ Access denied")
+        await update.message.reply_text("⛔ Không có quyền")
         return
     
     if not context.args:
-        await update.message.reply_text("❌ Usage: /check <username>")
+        await update.message.reply_text("❌ Dùng: /check <username>")
         return
     
     username = context.args[0]
-    success, result = supabase.rpc("rpc_admin_list_users", {"p_admin_pass": ADMIN_PASS})
+    client = get_client()
+    
+    success, result = client.rpc("rpc_admin_list_users", {"p_admin_pass": ADMIN_PASS})
     
     if not success or not isinstance(result, dict):
         await update.message.reply_text("❌ Connection error")
@@ -180,47 +200,57 @@ async def check_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = next((u for u in users if u.get('username', '').lower() == username.lower()), None)
     
     if user:
-        await update.message.reply_text(
-            f"👤 *{username}*\n\n📦 Plan: {user.get('plan', 'base').upper()}\n"
-            f"📅 Expires: {str(user.get('license_expires_at', '-'))[:19]}",
-            parse_mode='Markdown'
-        )
+        plan = user.get('plan', 'base').upper()
+        expires = user.get('license_expires_at', '-')
+        last_login = user.get('last_login', '-')
+        
+        msg = f"""
+👤 **User: {username}**
+
+📦 Plan: {plan}
+📅 Expires: {str(expires)[:19]}
+🕐 Last login: {str(last_login)[:19]}
+"""
+        await update.message.reply_text(msg, parse_mode='Markdown')
     else:
         await update.message.reply_text(f"❌ User not found: {username}")
 
-
 async def list_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ Access denied")
+        await update.message.reply_text("⛔ Không có quyền")
         return
     
-    success, result = supabase.rpc("rpc_admin_list_users", {"p_admin_pass": ADMIN_PASS})
+    client = get_client()
+    success, result = client.rpc("rpc_admin_list_users", {"p_admin_pass": ADMIN_PASS})
     
     if not success or not isinstance(result, dict):
         await update.message.reply_text("❌ Connection error")
         return
     
     users = result.get("users", [])
+    
     if not users:
         await update.message.reply_text("📋 No users yet")
         return
     
-    lines = ["👥 *Users*\n"]
-    for u in users[:15]:
-        lines.append(f"• `{u.get('username', '?')}` - {u.get('plan', 'base').upper()}")
+    lines = ["👥 **Users List**\n"]
+    for u in users[:20]:
+        username = u.get('username', '?')
+        plan = u.get('plan', 'base').upper()
+        lines.append(f"• `{username}` - {plan}")
     
-    if len(users) > 15:
-        lines.append(f"\n...and {len(users) - 15} more")
+    if len(users) > 20:
+        lines.append(f"\n... and {len(users) - 20} more")
     
     await update.message.reply_text('\n'.join(lines), parse_mode='Markdown')
 
-
 async def list_keys(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ Access denied")
+        await update.message.reply_text("⛔ Không có quyền")
         return
     
-    success, result = supabase.rpc("rpc_admin_list_keys", {"p_admin_pass": ADMIN_PASS})
+    client = get_client()
+    success, result = client.rpc("rpc_admin_list_keys", {"p_admin_pass": ADMIN_PASS})
     
     if not success or not isinstance(result, dict):
         await update.message.reply_text("❌ Connection error")
@@ -233,20 +263,39 @@ async def list_keys(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("📋 No unused keys")
         return
     
-    lines = ["🔑 *Unused Keys*\n"]
-    for k in unused[:8]:
-        lines.append(f"• `{k.get('key', '?')}`\n  {k.get('plan', 'pro').upper()} - {k.get('duration_days', 30)}d\n")
+    lines = ["🔑 **Unused Keys**\n"]
+    for k in unused[:10]:
+        key = k.get('key', '?')
+        plan = k.get('plan', 'pro').upper()
+        days = k.get('duration_days', 30)
+        lines.append(f"• `{key}`\n  {plan} - {days} days\n")
+    
+    if len(unused) > 10:
+        lines.append(f"\n... and {len(unused) - 10} more")
     
     await update.message.reply_text('\n'.join(lines), parse_mode='Markdown')
 
-
 def main():
-    print("🤖 License Admin Bot")
-    print(f"Admin IDs: {ADMIN_USER_IDS}")
-    print("Running...")
+    if not BOT_TOKEN:
+        print("❌ ERROR: BOT_TOKEN environment variable is required")
+        print("Add it in Replit Secrets!")
+        return
     
+    # Start web server in background thread
+    web_thread = threading.Thread(target=run_web_server, daemon=True)
+    web_thread.start()
+    
+    print("=" * 50)
+    print("🤖 License Admin Bot (Replit)")
+    print("=" * 50)
+    print(f"Admin IDs: {ADMIN_USER_IDS or 'All (testing)'}")
+    print("Bot is running... Use UptimeRobot to keep alive!")
+    print("=" * 50)
+    
+    # Create application
     app = Application.builder().token(BOT_TOKEN).build()
     
+    # Add handlers
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", start))
     app.add_handler(CommandHandler("myid", get_my_id))
@@ -256,8 +305,8 @@ def main():
     app.add_handler(CommandHandler("users", list_users))
     app.add_handler(CommandHandler("keys", list_keys))
     
+    # Run
     app.run_polling(allowed_updates=Update.ALL_TYPES)
-
 
 if __name__ == "__main__":
     main()
